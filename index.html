@@ -705,11 +705,12 @@ canvas#sigMC{flex:none;display:block;margin:auto auto 10px;width:min(calc(100vw 
     <div class="hkd-note" style="margin-bottom:10px;">Bir dosya indirir — telefonunuzda Dosyalar'a, mail'e veya istediğiniz bir yere kaydedin.</div>
     <button class="btn btn-a" id="btnBackupCreate" type="button">💾 Yedek Oluştur ve İndir</button>
     <div class="hkd-note" id="lastBackupInfo" style="margin-top:10px;"></div>
+    <div class="hkd-note" id="storageInfo" style="margin-top:6px;"></div>
   </div>
 
   <div class="card">
     <div class="clabel">📂 Yedekten Geri Yükle</div>
-    <div class="hkd-note" style="margin-bottom:10px;">Daha önce indirdiğiniz bir yedek dosyasını seçin. Mevcut cihazdaki hiçbir kayıt silinmez veya değiştirilmez — sadece eksik olanlar eklenir.</div>
+    <div class="hkd-note" style="margin-bottom:10px;">Daha önce indirdiğiniz bir yedek dosyasını seçin. Mevcut cihazdaki hiçbir kayıt silinmez. Eksik olanlar eklenir; dosyadaki kayıt cihazdakinden daha yeniyse (ör. PDF'ten kurtarılan rapor) onun yerine geçer.</div>
     <button class="btn btn-o" id="btnBackupRestore" type="button">📂 Dosya Seç ve Geri Yükle</button>
     <input type="file" id="restoreFileInput" accept="application/json,.json" style="display:none;">
     <div class="hkd-note" id="lastRestoreInfo" style="margin-top:10px;"></div>
@@ -1188,7 +1189,72 @@ canvas#sigMC{flex:none;display:block;margin:auto auto 10px;width:min(calc(100vw 
   <div class="sig-hint">Beyaz alanın içine imzalayın. Boşluklar kırpılır, imza PDF&#39;e kendi boyutunda eklenir.</div>
 </div>
 
+<style>html.booting body{visibility:hidden}</style>
 <script>
+// ═══ DEPOLAMA AÇILIŞI (8.6) ═══════════════════════════════════════════════
+// Kayıtlar artık IndexedDB'de (cihaz veritabanı) tutuluyor; localStorage'ın
+// ~5 MB sınırı fiş fotoğrafları/kartlar/imzalarla doluyordu. Açılışta tüm
+// kayıtlar belleğe okunur (window.__BOOT.data), eski localStorage kayıtları
+// bir kereliğine IndexedDB'ye taşınır, sonra uygulama kodu (_mainJs, _ykJs)
+// çalıştırılır — böylece uygulamadaki lsGet() senkron kalır.
+(function(){
+  var KEYS=['arc_reports','mn_hakedis','mn_pricelists','sr_eng','sr_cli','mn_teklifler','mn_last_backup','mn_last_restore','mn_yk_lists','sr_eng_titles'];
+  var DBN='meknovak_saha_platformu', ST='kv';
+  var boot=window.__BOOT={db:null,data:{},mode:'ls',note:''};
+  var started=false, domReady=false, storeReady=false;
+  document.documentElement.classList.add('booting');
+  function run(){
+    if(started||!domReady||!storeReady) return; started=true;
+    try{
+      ['_mainJs','_ykJs'].forEach(function(id){
+        var src=document.getElementById(id); if(!src) return;
+        var sc=document.createElement('script'); sc.text=src.textContent; document.body.appendChild(sc);
+      });
+    } finally { document.documentElement.classList.remove('booting'); }
+  }
+  function lsMode(note){ if(storeReady) return; boot.mode='ls'; boot.db=null; boot.data={}; boot.note=note||''; storeReady=true; run(); }
+  function useDb(db,data,note){ if(storeReady){ try{db.close();}catch(e){} return; }
+    try{ localStorage.setItem('mn_storage','idb'); }catch(e){}
+    boot.db=db; boot.data=data; boot.mode='idb'; boot.note=note||''; storeReady=true; run(); }
+  function migrate(db,data){
+    var move={}, ks=[];
+    KEYS.forEach(function(k){
+      if(Object.prototype.hasOwnProperty.call(data,k)) return;
+      var raw=null; try{ raw=localStorage.getItem(k); }catch(e){}
+      if(raw==null) return;
+      try{ move[k]=JSON.parse(raw); ks.push(k); }catch(e){}
+    });
+    if(!ks.length){ useDb(db,data,''); return; }
+    var tx;
+    try{ tx=db.transaction(ST,'readwrite'); var os=tx.objectStore(ST); ks.forEach(function(k){ os.put(move[k],k); }); }
+    catch(e){ lsMode('migratefail'); return; }
+    tx.oncomplete=function(){
+      ks.forEach(function(k){ data[k]=move[k]; try{ localStorage.removeItem(k); }catch(e){} });
+      useDb(db,data,'migrated:'+ks.join(','));
+    };
+    tx.onabort=function(){ lsMode('migratefail'); };
+  }
+  if(document.readyState==='loading') document.addEventListener('DOMContentLoaded',function(){ domReady=true; run(); });
+  else domReady=true;
+  setTimeout(function(){ lsMode('timeout'); },15000);
+  if(!window.indexedDB){ lsMode('noidb'); return; }
+  var req;
+  try{ req=indexedDB.open(DBN,1); }catch(e){ lsMode('openfail'); return; }
+  req.onupgradeneeded=function(){ req.result.createObjectStore(ST); };
+  req.onerror=function(){ lsMode('openfail'); };
+  req.onsuccess=function(){
+    var db=req.result, data={};
+    db.onversionchange=function(){ try{db.close();}catch(e){} };
+    try{
+      var tx=db.transaction(ST,'readonly'), cur=tx.objectStore(ST).openCursor();
+      cur.onsuccess=function(){ var c=cur.result; if(c){ data[c.key]=c.value; c.continue(); } };
+      tx.oncomplete=function(){ migrate(db,data); };
+      tx.onabort=function(){ lsMode('readfail'); };
+    }catch(e){ lsMode('readfail'); }
+  };
+})();
+</script>
+<script type="text/plain" id="_mainJs">
 // ═══ STATE ═══════════════════════════════════════════════════════════════
 const S={
   eng:'',client:'',ctContact:'',ctEmail:'',otLimit:'17:30',
@@ -1203,15 +1269,64 @@ const S={
 };
 
 // ═══ STORAGE ══════════════════════════════════════════════════════════════
-const MEM={};
-function lsGet(k,d){try{const v=localStorage.getItem(k);return v!=null?JSON.parse(v):(MEM[k]!==undefined?MEM[k]:d);}catch{return MEM[k]!==undefined?MEM[k]:d;}}
+// Kayıtlar IndexedDB'de (bkz. DEPOLAMA AÇILIŞI). MEM = açılışta okunan
+// tüm kayıtların bellek kopyası; lsGet buradan senkron okur, lsSet hem
+// MEM'i hem veritabanını günceller. IndexedDB yoksa eski localStorage
+// davranışına düşer. lsGet her seferinde kopya döndürür (localStorage'daki
+// JSON.parse davranışıyla aynı) ki okunan nesneyi değiştirmek kaydı bozmasın.
+const MEM=(window.__BOOT&&window.__BOOT.data)||{};
+const IDB=(window.__BOOT&&window.__BOOT.db)||null;
+function _clone(v){
+  if(v==null||typeof v!=='object') return v;
+  try{ return structuredClone(v); }catch(e){ return JSON.parse(JSON.stringify(v)); }
+}
+function lsGet(k,d){
+  if(Object.prototype.hasOwnProperty.call(MEM,k)) return MEM[k]===undefined?d:_clone(MEM[k]);
+  if(!IDB){ try{ const v=localStorage.getItem(k); if(v!=null) return JSON.parse(v); }catch(e){} }
+  return d;
+}
+let _storeWarnAt=0;
+function storageFail(k,e){
+  console.error('Kayıt başarısız — anahtar',k,e);
+  const now=Date.now(); if(now-_storeWarnAt<4000) return; _storeWarnAt=now;
+  alert(IDB
+    ? '⚠️ Kayıt başarısız oldu — telefonun/bilgisayarın depolama alanı dolu olabilir. Değişiklikleriniz şu an ekranda duruyor: sayfayı kapatmadan Yedekleme → "Yedek Oluştur ve İndir" ile yedek alın, sonra cihazda yer açıp tekrar deneyin.'
+    : '⚠️ Kayıt başarısız oldu — tarayıcı hafızası (yaklaşık 5 MB) dolu. Değişiklikleriniz şu an ekranda duruyor: sayfayı kapatmadan Yedekleme → "Yedek Oluştur ve İndir" ile yedek alın, sonra eski raporları/fotoğrafları silip tekrar deneyin.');
+}
 function lsSet(k,v){
-  MEM[k]=v;
-  try{
-    localStorage.setItem(k,JSON.stringify(v));
-  }catch(e){
-    console.error('localStorage save failed for key',k,e);
-    alert('⚠️ Kayıt başarısız oldu — cihazın depolama alanı dolu olabilir (genelde çok sayıda fotoğraf birikince olur). Lütfen eski/gereksiz raporları veya fotoğrafları silip tekrar deneyin — aksi halde şu anki değişiklikleriniz kaybolabilir.');
+  MEM[k]=_clone(v);
+  if(IDB){
+    try{
+      const tx=IDB.transaction('kv','readwrite');
+      tx.objectStore('kv').put(MEM[k]===undefined?null:MEM[k],k);
+      tx.onabort=function(){ storageFail(k,tx.error); };
+    }catch(e){ storageFail(k,e); }
+    return;
+  }
+  try{ localStorage.setItem(k,JSON.stringify(v)); }catch(e){ storageFail(k,e); }
+}
+function fmtMB(b){ return (b/1048576).toLocaleString('tr-TR',{maximumFractionDigits:b<10485760?1:0})+' MB'; }
+function renderStorageInfo(){
+  const el=document.getElementById('storageInfo'); if(!el) return;
+  let used=0; try{ Object.keys(MEM).forEach(function(k){ used+=JSON.stringify(MEM[k]==null?'':MEM[k]).length; }); }catch(e){}
+  const base = IDB
+    ? '✅ Kayıtlar cihaz veritabanında (IndexedDB) tutuluyor. Kayıtların boyutu ≈ '+fmtMB(used)+'.'
+    : '⚠️ Kayıtlar tarayıcı hafızasında (localStorage, yaklaşık 5 MB sınırlı). Kayıtların boyutu ≈ '+fmtMB(used)+'.';
+  el.textContent=base;
+  let txt=base, persistTxt='';
+  const paint=function(){ el.textContent=txt+persistTxt; };
+  if(IDB && navigator.storage && navigator.storage.estimate){
+    navigator.storage.estimate().then(function(est){
+      if(est && est.quota){ txt=base+' Bu site için kullanılabilir alan ≈ '+fmtMB(Math.max(0,est.quota-(est.usage||0)))+'.'; paint(); }
+    }).catch(function(){});
+  }
+  if(navigator.storage && navigator.storage.persisted){
+    navigator.storage.persisted().then(function(p){
+      persistTxt = p
+        ? ' 🔒 Kalıcı depolama: AÇIK — tarayıcı yer açmak için bu kayıtları kendiliğinden silmez.'
+        : ' ⚠️ Kalıcı depolama: KAPALI — telefonun hafızası çok dolarsa tarayıcı bu siteyi temizleyebilir. Siteyi yer işaretlerine veya ana ekrana eklemek bunu genelde açar; düzenli yedek alın.';
+      paint();
+    }).catch(function(){});
   }
 }
 // ═══ YEDEKLEME / GERİ YÜKLEME ═══════════════════════════════════════════
@@ -1236,8 +1351,11 @@ function exportBackup(){
   showPDFReadyModal(url,fname,blob,'application/json');
 }
 
-// Restore is ADD-ONLY: it never deletes or overwrites a record that's
-// already on this device. Saha Raporu / Hak Ediş / Fiyat Listesi records
+// Restore never DELETES anything. Since 8.7 a record that already exists
+// (same id) is REPLACED only when the file's copy is newer (later savedAt) —
+// e.g. a report recovered from its PDF replaces the stale draft while keeping
+// its id, so linked hak edişler stay linked. An older copy is skipped.
+// (Before 8.7 restore was strictly add-only.) Saha Raporu / Hak Ediş / Fiyat Listesi records
 // are matched by their unique id — anything from the backup whose id
 // isn't already present gets appended. The plain engineer/client name
 // lists are matched by value the same way. This means restoring an old
@@ -1252,18 +1370,24 @@ function restoreBackup(file){
     const data=(parsed&&parsed.data)||parsed; // tolerate a bare {key:[...]} file too
     if(!data||typeof data!=='object'){ alert('❌ Bu dosya bir yedek dosyasına benzemiyor.'); return; }
 
-    let addedTotal=0, skippedTotal=0;
+    let addedTotal=0, skippedTotal=0, updatedTotal=0;
     const summaryLines=[];
     BACKUP_KEYS.forEach(function(k){
       const incoming=Array.isArray(data[k])?data[k]:[];
       if(!incoming.length) return;
       const current=lsGet(k,[]);
       const isObjectList = incoming.length && typeof incoming[0]==='object' && incoming[0]!==null;
-      let added=0, skipped=0;
+      let added=0, skipped=0, updated=0;
       if(isObjectList){
         const existingIds=new Set(current.map(function(x){ return x&&x.id; }));
         incoming.forEach(function(rec){
-          if(rec && rec.id && existingIds.has(rec.id)){ skipped++; return; }
+          if(rec && rec.id && existingIds.has(rec.id)){
+            const ix=current.findIndex(function(x){ return x&&x.id===rec.id; });
+            const cur=current[ix];
+            if(ix>=0 && rec.savedAt && (!cur.savedAt || String(rec.savedAt)>String(cur.savedAt))){ current[ix]=rec; updated++; }
+            else skipped++;
+            return;
+          }
           current.push(rec);
           if(rec&&rec.id) existingIds.add(rec.id);
           added++;
@@ -1277,22 +1401,22 @@ function restoreBackup(file){
           added++;
         });
       }
-      if(added||skipped){
+      if(added||skipped||updated){
         lsSet(k,current);
-        addedTotal+=added; skippedTotal+=skipped;
+        addedTotal+=added; skippedTotal+=skipped; updatedTotal+=updated;
         const labelMap={arc_reports:'Saha Raporu',mn_hakedis:'Hak Ediş',mn_pricelists:'Fiyat Listesi',sr_eng:'Mühendis',sr_cli:'Müşteri',mn_teklifler:'Fiyat Teklifi'};
-        summaryLines.push((labelMap[k]||k)+': +'+added+(skipped?' (zaten vardı: '+skipped+')':''));
+        summaryLines.push((labelMap[k]||k)+': +'+added+(updated?' · güncellendi: '+updated:'')+(skipped?' (zaten vardı: '+skipped+')':''));
       }
     });
 
-    if(!addedTotal && !skippedTotal){
+    if(!addedTotal && !skippedTotal && !updatedTotal){
       alert('Bu yedek dosyasında geri yüklenecek bir şey bulunamadı.');
       return;
     }
-    const shortSummary='Toplam eklenen: '+addedTotal+(skippedTotal?' · Zaten mevcut: '+skippedTotal:'');
+    const shortSummary='Toplam eklenen: '+addedTotal+(updatedTotal?' · Güncellenen: '+updatedTotal:'')+(skippedTotal?' · Zaten mevcut: '+skippedTotal:'');
     lsSet('mn_last_restore',{date:new Date().toISOString(),summary:shortSummary});
     renderBackupInfo();
-    alert('✓ Geri yükleme tamamlandı — mevcut hiçbir kayıt silinmedi/değiştirilmedi.\n\n'+summaryLines.join('\n')+'\n\n'+shortSummary);
+    alert('✓ Geri yükleme tamamlandı — hiçbir kayıt silinmedi.'+(updatedTotal?' Dosyadaki daha yeni '+updatedTotal+' kayıt cihazdakinin yerine geçti.':'')+'\n\n'+summaryLines.join('\n')+'\n\n'+shortSummary);
     engineers=lsGet('sr_eng',DEF_ENG);
     clients=lsGet('sr_cli',DEF_CLI);
     showHome();
@@ -3164,6 +3288,7 @@ function showBackupScreen(){
   window.scrollTo(0,0);
 }
 function renderBackupInfo(){
+  renderStorageInfo();
   const lastBackup=lsGet('mn_last_backup',null);
   const lastBackupEl=document.getElementById('lastBackupInfo');
   if(lastBackupEl){
@@ -6342,8 +6467,19 @@ function initTeklifDelegation(){
 // APP_CHANGELOG'un başına bir kayıt eklenir. Büyük yeni özellik → ilk sayı
 // artar (7.0 → 8.0); düzeltme / küçük ekleme → ikinci sayı artar (7.0 → 7.1).
 // Dosya adı da aynı sürümü taşır: Saha_Raporu_Hak_Edis_Teklif_v8.5.html
-const APP_VERSION='8.5', APP_VERSION_DATE='01.11.2026';
+const APP_VERSION='8.7', APP_VERSION_DATE='23.12.2026';
 const APP_CHANGELOG=[
+  {v:'8.7',d:'23.12.2026',items:[
+    'Yedekten geri yükleme: dosyadaki kayıt cihazdakinden daha yeniyse artık onun yerine geçiyor (önceden atlanıyordu). Hiçbir kayıt silinmez; daha eski kopyalar yine atlanır',
+    'Bu sayede PDF\'ten kurtarılan raporlar, aynı rapor numarası ve hak ediş bağlantısıyla taslağın yerine oturuyor',
+    'Yedekleme ekranında "Kalıcı depolama: açık / kapalı" bilgisi'
+  ]},
+  {v:'8.6',d:'22.12.2026',items:[
+    'DÜZELTME: "Kayıt başarısız oldu — depolama alanı dolu" hatası. Kayıtlar artık tarayıcının ~5 MB\'lık hafızası yerine cihaz veritabanında (IndexedDB) tutuluyor; fotoğraflı raporlar için yüzlerce MB yer var',
+    'Mevcut kayıtlar ilk açılışta otomatik olarak yeni depoya taşınır — hiçbir şey yeniden girilmez',
+    'Yedekleme ekranında kayıtların boyutu ve kalan alan gösteriliyor',
+    'Kayıt yine de başarısız olursa, ekrandaki son değişiklikler artık yedek dosyasına da dahil ediliyor'
+  ]},
   {v:'8.5',d:'01.11.2026',items:[
     'DÜZELTME: Hak ediş, fiyat listesindeki yol çarpanı sonradan değiştirilince eski değerle (0,75) hesaplamaya devam ediyordu. Artık taslak hak edişler açılırken ve PDF oluşturulurken listedeki güncel değeri alıyor',
     'Hak ediş ekranında "Yol Zamanı Çarpanı" alanı görünür ve değiştirilebilir; tamamlanmış hak edişte liste farklıysa uyarı çıkar',
@@ -6422,6 +6558,13 @@ const APP_CHANGELOG=[
 
 // Always start at the home dashboard
 showHome();
+(function(){
+  try{ if(IDB && navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(function(){}); }catch(e){}
+  let migrated=false; try{ migrated=localStorage.getItem('mn_storage')==='idb'; }catch(e){}
+  if(!IDB && migrated){
+    setTimeout(function(){ alert('⚠️ Kayıtlı veriler bu sefer açılamadı. Lütfen sayfayı kapatıp yeniden açın. Bu ekranda yeni kayıt girmeyin — eski kayıtlarınız silinmedi.'); },300);
+  }
+})();
 </script>
 <!-- YOL / YAKIT BİLGİ KARTI -->
 <div class="pdf-modal-overlay" id="ykOverlay" style="align-items:flex-start;overflow-y:auto;padding:12px;">
@@ -6450,7 +6593,7 @@ showHome();
     </div>
   </div>
 </div>
-<script>
+<script type="text/plain" id="_ykJs">
 // ═══ YOL / YAKIT BİLGİ KARTI ═════════════════════════════════════════════
 // Hak Ediş'teki Yakıt ve Otoyol masraf satırları için, elle girilen / Excel'den
 // yapıştırılan / ekran görüntüsünden okunan bilgilerden MekNovak formatında bir
